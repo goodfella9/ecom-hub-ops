@@ -12,18 +12,16 @@ type Attachment = { part_id: string; filename: string; mime: string; size: numbe
 type Msg = { id: string; direction: "in" | "out"; from_addr: string; to_addr: string; sent_at: string; body_text: string; attachments: Attachment[] | null };
 type Sync = { store_key: string; mailbox: string; last_sync_at: string | null; ok: boolean | null; detail: string | null };
 
-const FILTERS = [
-  { k: "open", label: "OPEN", st: ["for_claude", "new", "needs_you", "awaiting_approval"] },
-  { k: "for_claude", label: "CLAUDE TO DO", st: ["for_claude"] },
-  { k: "awaiting_approval", label: "APPROVE", st: ["awaiting_approval"] },
-  { k: "needs_you", label: "NEEDS YOU", st: ["needs_you"] },
-  { k: "new", label: "NEW", st: ["new"] },
-  { k: "replied", label: "REPLIED", st: ["replied"] },
+// Tabs are organised by who has to act next, not by the raw ticket status.
+const TABS = [
+  { k: "you", label: "NEEDS YOU", st: ["awaiting_approval", "needs_you"] },
+  { k: "claude", label: "CLAUDE IS ON IT", st: ["for_claude", "new"] },
+  { k: "replied", label: "WAITING ON CUSTOMER", st: ["replied"] },
   { k: "done", label: "DONE", st: ["done"] },
 ];
 const STATUS: Record<string, { label: string; col: string }> = {
   new: { label: "NEW", col: "#38d6ff" },
-  needs_you: { label: "NEEDS YOU", col: "#ff5d47" },
+  needs_you: { label: "FLAGGED", col: "#ff8b78" },
   awaiting_approval: { label: "APPROVE", col: "#ffc24a" },
   for_claude: { label: "CLAUDE TO DO", col: "#b892ff" },
   replied: { label: "REPLIED", col: "#3ee08f" },
@@ -34,11 +32,52 @@ const ago = (iso: string) => {
   const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 };
+const daysSince = (iso: string) => (Date.now() - new Date(iso).getTime()) / 86_400_000;
+const waitText = (iso: string) => {
+  const d = daysSince(iso);
+  return d < 1 ? `${Math.max(1, Math.round(d * 24))} hr` : `${Math.round(d)} day${Math.round(d) === 1 ? "" : "s"}`;
+};
+const when = (iso: string) => new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+// ---------- What kind of decision is this? ----------
+const GROUPS = [
+  { k: "remake", label: "REMAKES & RESHIPS" },
+  { k: "money", label: "REFUNDS & MONEY" },
+  { k: "other", label: "OTHER CALLS" },
+];
+function groupOf(t: Ticket): string {
+  const types = (t.draft_actions ?? []).map((a) => a.type);
+  const text = `${t.draft_reason ?? ""} ${t.note ?? ""}`.toLowerCase();
+  if (types.includes("replacement") || /\b(remake|reprint|re-?ship|replacement)\b/.test(text)) return "remake";
+  if (types.some((x) => ["refund_items", "cancel_refund", "upgrade_shipping", "invoice"].includes(x)) || /\b(refund|discount|chargeback|cancel)\b/.test(text)) return "money";
+  return "other";
+}
+// One plain line for the list: the first sentence of Claude's reason or note.
+function headline(t: Ticket): string {
+  const src = (t.draft_reason || t.note || t.snippet || t.subject || "").replace(/\s+/g, " ").trim();
+  const first = src.split(/(?<=[.!?])\s+(?=[A-Z("'])/)[0] ?? src;
+  return first.length > 150 ? `${first.slice(0, 147)}…` : first;
+}
+const amountOf = (t: Ticket) => `${t.draft_reason ?? ""} ${t.note ?? ""}`.match(/\$\d[\d,]*(?:\.\d{2})?/)?.[0] ?? null;
+// Emails forwarded from store notifications arrive full of blank lines; tidy them for reading.
+const tidy = (s: string) => (s ?? "").replace(/[ \t\r‌ ]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+
+// A draft whose only blank is one clean [[CHOOSE: a || b]] becomes side-by-side option cards.
+function parseChoice(raw: string): string[] | null {
+  const m = raw.match(/^\[\[\s*CHOOSE(?: ONE)?\s*:\s*([\s\S]*)\]\]$/i);
+  if (!m) return null;
+  const parts = m[1].split("||").map((x) => x.trim());
+  if (parts.length < 2 || parts.some((p) => /\[\[|\]\]/.test(p))) return null;
+  return parts;
+}
+const fillChoice = (draft: string, raw: string, text: string) =>
+  draft.replace(raw, text).replace(/\n{3,}/g, "\n\n").replace(/[ \t]+\n/g, "\n").trim();
 
 export default function Inbox({ onCount }: { onCount: (n: number) => void }) {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [sync, setSync] = useState<Sync[]>([]);
-  const [filter, setFilter] = useState("open");
+  const [tab, setTab] = useState("you");
+  const [counts, setCounts] = useState<Record<string, number>>({});
   const [store, setStore] = useState("all");
   const [showSystem, setShowSystem] = useState(false);
   const [systemCount, setSystemCount] = useState(0);
@@ -47,191 +86,349 @@ export default function Inbox({ onCount }: { onCount: (n: number) => void }) {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState("");
   const [msg, setMsg] = useState("");
+  const [flash, setFlash] = useState("");
   const [jump, setJump] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [showAll, setShowAll] = useState(false);
   const goTo = async (e: React.FormEvent) => {
     e.preventDefault();
     const n = Number(jump.replace(/\D/g, ""));
     if (!n) return;
     const { data } = await supabase.from("tickets").select("id,status,category").eq("ticket_no", n).maybeSingle();
-    if (!data) { setMsg(`No ticket #${n}.`); return; }
-    setStore("all"); setFilter(data.status); if (data.category === "notification") setShowSystem(true); setSel(data.id); setJump(""); setMsg("");
+    if (!data) { setFlash(`No ticket #${n}.`); return; }
+    setStore("all"); setTab(TABS.find((t) => t.st.includes(data.status))?.k ?? "you");
+    if (data.category === "notification") setShowSystem(true);
+    setSel(data.id); setJump(""); setFlash("");
   };
 
   const load = useCallback(async () => {
-    const st = FILTERS.find((f) => f.k === filter)!.st;
-    let q = supabase.from("tickets").select("*").in("status", st).order("priority").order("last_message_at", { ascending: false }).limit(300);
+    const st = TABS.find((f) => f.k === tab)!.st;
+    // "Needs you" lists the longest-waiting customer first; the other tabs show the newest activity first.
+    let q = supabase.from("tickets").select("*").in("status", st).limit(300);
+    q = tab === "you" ? q.order("last_message_at", { ascending: true }) : q.order("priority").order("last_message_at", { ascending: false });
     if (store !== "all") q = q.eq("store_key", store);
     if (!showSystem) q = q.or("category.is.null,category.neq.notification");
     let sq = supabase.from("tickets").select("id", { count: "exact", head: true }).eq("category", "notification").in("status", st);
     if (store !== "all") sq = sq.eq("store_key", store);
-    const [{ data }, { data: s }, { count }, { count: sys }] = await Promise.all([
+    const tabCount = (statuses: string[]) => {
+      let c = supabase.from("tickets").select("id", { count: "exact", head: true }).in("status", statuses).or("category.is.null,category.neq.notification");
+      if (store !== "all") c = c.eq("store_key", store);
+      return c;
+    };
+    const [{ data }, { data: s }, { count }, { count: sys }, ...tc] = await Promise.all([
       q, supabase.from("gmail_sync_state").select("*"),
       supabase.from("tickets").select("id", { count: "exact", head: true }).in("status", ["needs_you", "awaiting_approval"]),
       sq,
+      ...TABS.filter((t) => t.k !== "done").map((t) => tabCount(t.st)),
     ]);
     setTickets(data ?? []); setSync(s ?? []); onCount(count ?? 0); setSystemCount(sys ?? 0);
-  }, [filter, store, showSystem, onCount]);
+    const next: Record<string, number> = {};
+    TABS.filter((t) => t.k !== "done").forEach((t, i) => { next[t.k] = tc[i]?.count ?? 0; });
+    setCounts(next);
+  }, [tab, store, showSystem, onCount]);
   useEffect(() => { load(); const t = setInterval(load, 30_000); return () => clearInterval(t); }, [load]);
+
+  // The order tickets appear on screen (grouped on the "Needs you" tab), used for "next ticket".
+  const sections = useMemo(() => {
+    if (tab !== "you") return [{ k: "all", label: "", items: tickets }];
+    return GROUPS.map((g) => ({ ...g, items: tickets.filter((t) => groupOf(t) === g.k) })).filter((g) => g.items.length);
+  }, [tickets, tab]);
+  const ordered = useMemo(() => sections.flatMap((s) => s.items), [sections]);
 
   const cur = useMemo(() => tickets.find((t) => t.id === sel) ?? null, [tickets, sel]);
   useEffect(() => {
-    if (!sel) return;
+    if (!sel) { setMsgs([]); return; }
     supabase.from("ticket_messages").select("id,direction,from_addr,to_addr,sent_at,body_text,attachments").eq("ticket_id", sel).order("sent_at").then(({ data }) => setMsgs(data ?? []));
   }, [sel, cur?.last_message_at]);
-  const [chosen, setChosen] = useState<string[]>([]);
-  useEffect(() => { setDraft(cur?.draft_body ?? ""); setMsg(""); setChosen([]); }, [cur?.id, cur?.draft_body]);
+  useEffect(() => { setDraft(cur?.draft_body ?? ""); setMsg(""); }, [cur?.id, cur?.draft_body]);
   const [instr, setInstr] = useState("");
-  useEffect(() => { setInstr(""); }, [cur?.id]);
+  useEffect(() => { setInstr(""); setEditing(false); setShowAll(false); }, [cur?.id]);
   const actions = cur?.draft_actions ?? [];
-  // Actions that will run: always-run ones + those tied to an option Brian picked (and whose text is still in the reply).
-  // Once every blank is filled, an option-tied action runs if its option text is in the reply (picked or typed).
-  const blanksLeft = findBlanks(draft).length;
-  const willRun = actions.filter((a) => !a.when || (!blanksLeft && draft.includes(a.when)));
-  void chosen;
+  // Actions that run with a given reply: always-run ones + those tied to an option whose text is in that reply.
+  const runFor = (body: string) => actions.filter((a) => !a.when || body.includes(a.when));
+  const blanks = findBlanks(draft);
+  const blanksLeft = blanks.length;
+  const willRun = blanksLeft ? actions.filter((a) => !a.when) : runFor(draft);
   const doneIds = new Set((cur?.action_log ?? []).filter((l) => l.ok).map((l) => l.id));
+  const raw0 = blanks[0] ?? "";
+  const options = blanksLeft === 1 ? parseChoice(raw0) : null;
+  const recommended = options ? Number(cur?.draft_reason?.match(/recommend[^.]*?option\s*(\d)/i)?.[1] ?? 0) - 1 : -1;
+  const hasDraft = !!cur?.draft_body;
+  // Drafts with a fill-in blank or several choices can't be one-click cards: open the full editor for those.
+  const needsEditor = hasDraft && blanksLeft > 0 && !options;
+  const showEditor = editing || needsEditor || (!hasDraft && cur?.status !== "for_claude");
 
+  const nextAfter = (id: string) => {
+    const i = ordered.findIndex((t) => t.id === id);
+    return ordered[i + 1]?.id ?? ordered[i - 1]?.id ?? null;
+  };
   const act = async (action: string, extra: Record<string, unknown> = {}) => {
     if (!cur) return;
-    setBusy(action); setMsg("");
+    setBusy(action); setMsg(""); setFlash("");
+    const who = `#${cur.ticket_no} ${cur.customer_name || cur.customer_email || ""}`.trim();
+    const moveOn = ["send", "done", "instruct"].includes(action) && tab !== "done";
+    const next = moveOn ? nextAfter(cur.id) : cur.id;
     try {
       const r: any = await callFn("inbox", { action, ticket_id: cur.id, ...extra });
-      setMsg(action === "send" ? `${(r.actions_done ?? []).length ? `Done: ${r.actions_done.join(" · ")}. ` : ""}Sent to ${r.to}.`
-        : action === "done" ? "Filed as Completed."
-        : action === "instruct" ? "Sent to Claude. The ticket stays open until Claude has done it."
-        : action === "cancel_instruction" ? "Taken back from Claude." : "Saved.");
+      const text = action === "send" ? `${who}: ${(r.actions_done ?? []).length ? `${r.actions_done.join(" · ")}. ` : ""}Sent to ${r.to}.`
+        : action === "done" ? `${who}: filed as Completed.`
+        : action === "instruct" ? `${who}: sent to Claude. It stays open until Claude has done it.`
+        : action === "cancel_instruction" ? "Taken back from Claude." : "Saved.";
       if (action === "instruct") setInstr("");
       await load();
+      if (moveOn) { setSel(next); setFlash(text); } else setMsg(text);
     } catch (e) { setMsg((e as Error).message); }
     setBusy("");
   };
+  const send = (body: string) => act("send", { body, actions: runFor(body).map((a) => a.id) });
   const syncNow = async () => {
-    setBusy("sync"); setMsg("");
-    try { await callFn("gmail-sync", {}); } catch (e) { setMsg((e as Error).message); }
+    setBusy("sync"); setFlash("");
+    try { await callFn("gmail-sync", {}); } catch (e) { setFlash((e as Error).message); }
     await load(); setBusy("");
   };
+
+  const inbound = msgs.filter((m) => m.direction === "in");
+  const latestIn = inbound[inbound.length - 1] ?? msgs[msgs.length - 1] ?? null;
+  const photoMsg = [...inbound].reverse().find((m) => (m.attachments ?? []).some((a) => isImg(a) && !(a.inline && a.size < 15_000))) ?? null;
+  const shown = showAll ? msgs : latestIn ? [latestIn] : [];
+  const youCount = counts.you ?? 0;
 
   return (
     <>
       <div className="between">
-        <div><div className="eyebrow">// SUPPORT INBOX · ALL STORES</div><h1>Support inbox</h1></div>
-        <button className="btn primary" onClick={syncNow} disabled={busy === "sync"}>{busy === "sync" ? "SYNCING…" : "SYNC NOW"}</button>
+        <div>
+          <div className="eyebrow">// SUPPORT INBOX · ALL STORES</div>
+          <h1>{tab === "you" ? (youCount ? `${youCount} decision${youCount === 1 ? "" : "s"} waiting on you` : "Nothing is waiting on you") : "Support inbox"}</h1>
+        </div>
+        <div className="row" style={{ gap: 10, alignItems: "center" }}>
+          <div className="syncbar" aria-label="Mailbox connections">
+            {["cmp", "mvp", "arca"].map((k) => {
+              const s = sync.find((x) => x.store_key === k);
+              const col = !s?.last_sync_at ? "#7fa9bf" : s.ok ? "#3ee08f" : "#ff5d47";
+              return (
+                <span key={k} title={`${s?.mailbox ?? STORE_NAME[k]}: ${!s?.last_sync_at ? "waiting for Google access" : s.ok ? `synced ${ago(s.last_sync_at)} ago` : s.detail}`}>
+                  <span className="dot" style={{ background: col }} /> {k.toUpperCase()} {!s?.last_sync_at ? "—" : s.ok ? ago(s.last_sync_at) : "ERROR"}
+                </span>
+              );
+            })}
+          </div>
+          <form onSubmit={goTo}><input className="jump" value={jump} onChange={(e) => setJump(e.target.value)} placeholder="Go to #" aria-label="Go to ticket number" style={{ width: 90 }} /></form>
+          <button className="btn" onClick={syncNow} disabled={busy === "sync"}>{busy === "sync" ? "SYNCING…" : "SYNC NOW"}</button>
+        </div>
       </div>
+      {sync.some((s) => s.ok === false) && <div className="panel hot">{sync.filter((s) => s.ok === false).map((s) => <div key={s.store_key}><b>{STORE_NAME[s.store_key]}</b>: {s.detail}</div>)}</div>}
 
-      <section className="grid" aria-label="Mailbox connections">
-        {["cmp", "arca", "mvp"].map((k) => {
-          const s = sync.find((x) => x.store_key === k);
-          const col = !s?.last_sync_at ? "#7fa9bf" : s.ok ? "#3ee08f" : "#ff5d47";
-          return (
-            <div className="panel" key={k}>
-              <div className="store-head"><span className="dot" style={{ width: 9, height: 9, background: col, boxShadow: `0 0 8px ${col}` }} /><span className="name">{STORE_NAME[k]}</span></div>
-              <div className="sub mono">{s?.mailbox ?? "—"}</div>
-              <div className="sub" style={{ color: s?.ok === false ? "#ff8b78" : undefined }}>
-                {!s?.last_sync_at ? "Waiting for Google access" : s.ok ? `Synced ${ago(s.last_sync_at)} ago` : s.detail}
-              </div>
-            </div>
-          );
-        })}
-      </section>
-
-      <div className="row" role="toolbar" aria-label="Filters" style={{ flexWrap: "wrap" }}>
-        {FILTERS.map((f) => <button key={f.k} className={`btn chip ${filter === f.k ? "on" : ""}`} onClick={() => { setFilter(f.k); setSel(null); }}>{f.label}</button>)}
+      <div className="row" role="toolbar" aria-label="Filters" style={{ flexWrap: "wrap", gap: 8 }}>
+        {TABS.map((f) => (
+          <button key={f.k} className={`btn chip tab ${tab === f.k ? (f.k === "you" ? "on gold" : "on") : ""}`} onClick={() => { setTab(f.k); setSel(null); setFlash(""); }}>
+            {f.label}{counts[f.k] !== undefined ? ` · ${counts[f.k]}` : ""}
+          </button>
+        ))}
         <button className={`btn chip ${showSystem ? "on" : ""}`} onClick={() => setShowSystem(!showSystem)} aria-pressed={showSystem}>SYSTEM MAIL {systemCount ? `(${systemCount})` : ""}</button>
-        <form onSubmit={goTo} className="row" style={{ gap: 6 }}><input className="jump" value={jump} onChange={(e) => setJump(e.target.value)} placeholder="Go to #" aria-label="Go to ticket number" style={{ width: 90 }} /></form>
         <span className="spacer" />
-        {["all", "cmp", "arca", "mvp"].map((k) => <button key={k} className={`btn chip ${store === k ? "on" : ""}`} onClick={() => { setStore(k); setSel(null); }}>{k === "all" ? "ALL STORES" : k.toUpperCase()}</button>)}
+        {["all", "cmp", "mvp", "arca"].map((k) => <button key={k} className={`btn chip ${store === k ? "on" : ""}`} onClick={() => { setStore(k); setSel(null); }}>{k === "all" ? "ALL STORES" : k.toUpperCase()}</button>)}
       </div>
+      {flash && <div className="panel flash" role="status">{flash}</div>}
 
       <div className="inbox">
         <section className="panel inbox-list" aria-label="Tickets">
-          {tickets.length === 0 && <div className="sub">Nothing here.</div>}
-          {tickets.map((t) => {
-            const st = STATUS[t.status];
-            return (
-              <button key={t.id} className={`ticket ${sel === t.id ? "on" : ""}`} onClick={() => setSel(t.id)}>
-                <div className="between" style={{ gap: 8 }}>
-                  <span><span className="tag" style={{ color: st.col, borderColor: st.col }}>{st.label}</span>{(t.draft_actions ?? []).length > 0 && <span className="tag" style={{ marginLeft: 6, color: "#ffc24a", borderColor: "#ffc24a" }} title="Approving also takes action">⚡{t.draft_actions.length}</span>}</span>
-                  <span className="sub mono"><b className="tno">#{t.ticket_no}</b> · {t.store_key.toUpperCase()} · {ago(t.last_message_at)}</span>
-                </div>
-                <div className={`t-from ${t.unread ? "unread" : ""}`}>{t.customer_name || t.customer_email}{t.in_spam ? " · SPAM" : ""}{t.category === "sms" ? " · TEXT" : ""}{t.category === "notification" ? " · SYSTEM" : ""}</div>
-                <div className="t-subj">{t.subject}{t.order_ref ? ` · #${t.order_ref}` : ""}</div>
-                <div className="sub t-snip">{t.status === "for_claude" && t.instruction ? `→ Claude: ${t.instruction}` : t.note || t.draft_reason || t.snippet}</div>
-              </button>
-            );
-          })}
+          {tickets.length === 0 && <div className="sub" style={{ padding: 8 }}>{tab === "you" ? "All clear. Nothing needs a decision." : "Nothing here."}</div>}
+          {sections.map((sec) => (
+            <div key={sec.k} className="q-group">
+              {sec.label && <div className="q-head"><span>{sec.label} · {sec.items.length}</span><span className="sub">longest wait first</span></div>}
+              {sec.items.map((t) => {
+                const st = STATUS[t.status];
+                const amt = amountOf(t);
+                const late = tab === "you" && daysSince(t.last_message_at) >= 7;
+                return (
+                  <button key={t.id} className={`ticket ${sel === t.id ? "on" : ""}`} onClick={() => setSel(t.id)}>
+                    <div className="between" style={{ gap: 8, alignItems: "baseline" }}>
+                      <span className={`t-from ${t.unread ? "unread" : ""}`}>{t.customer_name || t.customer_email} <span className="t-store">{t.store_key.toUpperCase()}</span></span>
+                      <span className={`t-wait ${late ? "late" : ""}`}>{tab === "you" ? waitText(t.last_message_at) : ago(t.last_message_at)}</span>
+                    </div>
+                    <div className="t-ask">{t.status === "for_claude" && t.instruction ? `→ Claude: ${t.instruction}` : tab === "you" ? headline(t) : t.subject}</div>
+                    <div className="between sub" style={{ gap: 8 }}>
+                      <span>
+                        {tab !== "you" && <span className="tag" style={{ color: st.col, borderColor: st.col, marginRight: 6 }}>{st.label}</span>}
+                        {tab === "you" && t.status === "needs_you" && !t.draft_body && <span className="tag" style={{ color: st.col, borderColor: st.col, marginRight: 6 }}>NO DRAFT</span>}
+                        {amt ?? ""}{amt && (t.draft_actions ?? []).length ? " · " : ""}{(t.draft_actions ?? []).length > 0 ? `${t.draft_actions.length} Shopify action${t.draft_actions.length > 1 ? "s" : ""}` : ""}
+                        {t.in_spam ? " · SPAM" : ""}{t.category === "sms" ? " · TEXT" : ""}{t.category === "notification" ? " · SYSTEM" : ""}
+                      </span>
+                      <b className="tno">#{t.ticket_no}</b>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </section>
 
-        <section className="panel inbox-thread" aria-label="Thread">
-          {!cur && <div className="sub">Pick a ticket.</div>}
+        <section className="panel inbox-thread" aria-label="Ticket">
+          {!cur && <div className="sub">{ordered.length ? "Pick a ticket on the left. The decision shows first, the emails below it." : "Nothing to show."}</div>}
           {cur && (
             <>
-              <div className="eyebrow"><span className="tno">TICKET #{cur.ticket_no}</span> · {STORE_NAME[cur.store_key] ?? cur.store_key} · {cur.customer_email}</div>
-              <h2 style={{ margin: "4px 0 12px" }}>{cur.subject}</h2>
-              {cur.note && <div className="panel hot" style={{ marginBottom: 12 }}><div className="label">FLAGGED</div>{cur.note}</div>}
-              <div className="msgs">
-                {msgs.map((m) => (
-                  <div key={m.id} className={`msg ${m.direction}`}>
-                    <div className="sub mono">{m.direction === "in" ? m.from_addr : "You"} · {new Date(m.sent_at).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>
-                    <div className="msg-body">{m.body_text}</div>
-                    <Attachments msg={m} />
+              <div className="between" style={{ alignItems: "flex-start", gap: 12 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div className="eyebrow"><span className="tno">TICKET #{cur.ticket_no}</span> · {(STORE_NAME[cur.store_key] ?? cur.store_key).toUpperCase()}{tab === "you" ? ` · ${GROUPS.find((g) => g.k === groupOf(cur))?.label}` : ` · ${STATUS[cur.status]?.label}`}</div>
+                  <h2 className="t-title">{cur.customer_name || cur.customer_email}</h2>
+                  <div className="sub" style={{ fontSize: 13 }}>{cur.subject}{cur.order_ref ? ` · order #${cur.order_ref}` : ""} · {cur.customer_email}</div>
+                </div>
+                {cur.status !== "done" && (
+                  <div style={{ textAlign: "right" }}>
+                    <div className={`wait-big ${daysSince(cur.last_message_at) >= 7 ? "late" : ""}`}>{waitText(cur.last_message_at)}</div>
+                    <div className="sub">since last message{inbound.length > 1 ? ` · wrote ${inbound.length} times` : ""}</div>
                   </div>
-                ))}
+                )}
               </div>
-              {cur.status === "for_claude" ? (
-                <div className="panel" style={{ marginBottom: 12, borderColor: "#b892ff" }}>
+
+              {(cur.draft_reason || cur.note || photoMsg) && (
+                <div className="happened">
+                  <div style={{ flex: "1 1 320px", minWidth: 0 }}>
+                    <div className="label">WHAT HAPPENED</div>
+                    {cur.draft_reason && <div style={{ marginTop: 4 }}>{cur.draft_reason}</div>}
+                    {cur.note && cur.note !== cur.draft_reason && <div style={{ marginTop: 6 }}>{cur.draft_reason ? <span className="label">NOTE </span> : null}{cur.note}</div>}
+                  </div>
+                  {photoMsg && <div style={{ flex: "0 1 auto" }}><div className="label">CUSTOMER'S PHOTOS</div><Attachments msg={photoMsg} /></div>}
+                </div>
+              )}
+
+              {cur.status === "for_claude" && (
+                <div className="panel" style={{ borderColor: "#b892ff" }}>
                   <div className="label" style={{ color: "#b892ff" }}>WAITING ON CLAUDE</div>
                   <div className="msg-body" style={{ marginTop: 4 }}>{cur.instruction}</div>
                   <div className="sub" style={{ marginTop: 6 }}>
-                    {cur.instruction_by ?? "You"}{cur.instruction_at ? ` · ${new Date(cur.instruction_at).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : ""}.
-                    {" "}Claude does it on the next inbox run (or say "do my Hub tasks" in chat), then files the ticket. If it can't, it comes back as NEEDS YOU with a note.
+                    {cur.instruction_by ?? "You"}{cur.instruction_at ? ` · ${when(cur.instruction_at)}` : ""}.
+                    {" "}Claude does it on the next inbox run (or say "do my Hub tasks" in chat), then files the ticket. If it can't, it comes back to you with a note.
                   </div>
                   <button className="btn" style={{ marginTop: 8 }} disabled={!!busy} onClick={() => act("cancel_instruction")}>TAKE IT BACK</button>
                 </div>
-              ) : (
-                <div className="panel" style={{ marginBottom: 12 }}>
-                  <label className="field"><span className="label">TELL CLAUDE WHAT TO DO</span>
-                    <textarea rows={2} value={instr} onChange={(e) => setInstr(e.target.value)}
-                      placeholder='e.g. "Send a free reprint, same design, and let him know" or "Refund $10.50, no reply needed"' />
-                  </label>
-                  <div className="row" style={{ marginTop: 6 }}>
-                    <button className="btn" style={{ borderColor: "#b892ff", color: "#b892ff" }} disabled={!!busy || instr.trim().length < 3} onClick={() => act("instruct", { instruction: instr })}>
-                      {busy === "instruct" ? "SENDING…" : "SEND TO CLAUDE"}
-                    </button>
-                    <span className="sub">Stays open until Claude has done it. Your instruction is the approval.</span>
+              )}
+
+              {cur.status !== "done" && cur.status !== "for_claude" && (
+                <div>
+                  <div className="label" style={{ color: "#ffc24a", marginBottom: 8 }}>YOUR CALL</div>
+                  <div className="opts">
+                    {options && !editing && options.map((o, i) => {
+                      const body = fillChoice(draft, raw0, o);
+                      const acts = runFor(body);
+                      return (
+                        <div key={i} className={`opt ${i === recommended ? "rec" : ""}`}>
+                          <div className="between" style={{ alignItems: "baseline" }}>
+                            <span className="opt-title">OPTION {i + 1}</span>
+                            {i === recommended && <span className="label" style={{ color: "#ffc24a" }}>RECOMMENDED</span>}
+                          </div>
+                          <div className="opt-say">{o ? <>“{o}”</> : <span className="sub">Leave that line out of the reply.</span>}</div>
+                          <ul className="opt-does">
+                            {acts.map((a) => <li key={a.id} className="does-act">{a.summary}{doneIds.has(a.id) ? " (already done)" : ""}</li>)}
+                            {acts.length === 0 && <li>Email only. Nothing changes in Shopify.</li>}
+                          </ul>
+                          <span className="spacer" />
+                          <button className={`btn ${i === recommended || recommended < 0 ? "gold" : "primary"}`} disabled={!!busy} onClick={() => send(body)}>
+                            {busy === "send" ? "WORKING…" : acts.length ? `APPROVE, DO ${acts.length} ACTION${acts.length > 1 ? "S" : ""} & SEND` : "APPROVE & SEND"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {hasDraft && blanksLeft === 0 && !editing && (
+                      <div className="opt rec">
+                        <span className="opt-title">SEND CLAUDE'S REPLY</span>
+                        <ul className="opt-does">
+                          {willRun.map((a) => <li key={a.id} className="does-act">{a.summary}{doneIds.has(a.id) ? " (already done)" : ""}</li>)}
+                          {willRun.length === 0 && <li>Email only. Nothing changes in Shopify.</li>}
+                          <li>Sends the reply below to {cur.customer_email}</li>
+                        </ul>
+                        <span className="spacer" />
+                        <button className="btn gold" disabled={!!busy} onClick={() => send(draft)}>
+                          {busy === "send" ? "WORKING…" : willRun.length ? `APPROVE, DO ${willRun.length} ACTION${willRun.length > 1 ? "S" : ""} & SEND` : "APPROVE & SEND"}
+                        </button>
+                      </div>
+                    )}
+                    {needsEditor && !editing && (
+                      <div className="opt">
+                        <span className="opt-title">NEEDS A DETAIL FROM YOU</span>
+                        <div className="sub">This reply has {blanksLeft} blank{blanksLeft > 1 ? "s" : ""} only you can fill in. They're listed just below.</div>
+                      </div>
+                    )}
+                    <div className="opt claude">
+                      <label className="field" style={{ flex: 1 }}><span className="opt-title">{hasDraft ? "SOMETHING ELSE" : "TELL CLAUDE WHAT TO DO"}</span>
+                        <textarea rows={3} value={instr} onChange={(e) => setInstr(e.target.value)}
+                          placeholder='e.g. "Send a free reprint, same design, and let him know" or "Refund $10.50, no reply needed"' />
+                      </label>
+                      <button className="btn" style={{ borderColor: "#b892ff", color: "#d9c6ff" }} disabled={!!busy || instr.trim().length < 3} onClick={() => act("instruct", { instruction: instr })}>
+                        {busy === "instruct" ? "SENDING…" : "SEND TO CLAUDE"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="sub" style={{ marginTop: 8 }}>Shopify actions run first. If one fails, the customer gets no email. After you choose, the next ticket opens.</div>
+                </div>
+              )}
+
+              {cur.status !== "done" && cur.status !== "for_claude" && !showEditor && hasDraft && (
+                <div className="reply-preview">
+                  <div className="between" style={{ alignItems: "baseline" }}>
+                    <div className="label">REPLY {(cur.customer_name || "THE CUSTOMER").split(" ")[0].toUpperCase()} WILL GET</div>
+                    <button className="link" onClick={() => setEditing(true)}>Edit reply</button>
+                  </div>
+                  <div className="msg-body">
+                    {options ? <>{draft.split(raw0)[0]}<mark className="pick">the option you pick</mark>{draft.split(raw0).slice(1).join(raw0)}</> : draft}
                   </div>
                 </div>
               )}
-              {cur.status !== "done" && (
+
+              {cur.status !== "done" && cur.status !== "for_claude" && showEditor && (
                 <div className="reply">
-                  {cur.draft_reason && <div className="panel warm" style={{ marginBottom: 10 }}><div className="label">WHY THIS NEEDS YOU</div>{cur.draft_reason}</div>}
-                  <Blanks draft={draft} setDraft={setDraft} actions={actions} onPick={(text) => setChosen((c) => [...new Set([...c, ...actions.filter((a) => a.when === text).map((a) => a.id)])])} />
-                  <label className="field"><span className="label">REPLY {cur.draft_body ? "(DRAFT BY CLAUDE — EDIT FREELY)" : ""}</span>
+                  <Blanks draft={draft} setDraft={setDraft} actions={actions} onPick={() => undefined} />
+                  <label className="field"><span className="label">REPLY {hasDraft ? "(DRAFT BY CLAUDE — EDIT FREELY)" : ""}</span>
                     <textarea rows={8} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Write a reply…"
-                      style={findBlanks(draft).length ? { borderColor: "#ff5d47", boxShadow: "0 0 0 1px #ff5d47" } : undefined} />
+                      style={blanksLeft ? { borderColor: "#ff5d47", boxShadow: "0 0 0 1px #ff5d47" } : undefined} />
                   </label>
-                  {findBlanks(draft).length > 0 && <Preview draft={draft} />}
+                  {blanksLeft > 0 && <Preview draft={draft} />}
                   <div className={`panel ${willRun.length ? "warm" : ""}`} style={{ marginTop: 10 }}>
                     <div className="label">WHAT APPROVING DOES</div>
                     {blanksLeft > 0 && actions.some((a) => a.when) && <div className="sub" style={{ marginTop: 4 }}>Depends on the option you pick. Each option above shows what it does.</div>}
                     <ol style={{ margin: "6px 0 0", paddingLeft: 20 }}>
-                      {willRun.map((a) => <li key={a.id}>⚡ {a.summary}{doneIds.has(a.id) ? " (already done)" : ""}</li>)}
-                      <li>✉ Send this reply to {cur.customer_email}</li>
+                      {willRun.map((a) => <li key={a.id}>{a.summary}{doneIds.has(a.id) ? " (already done)" : ""}</li>)}
+                      <li>Send this reply to {cur.customer_email}</li>
                     </ol>
                     {willRun.length === 0 && blanksLeft === 0 && <div className="sub" style={{ marginTop: 6 }}>Email only. Nothing changes in Shopify and nobody else is notified.</div>}
                     {willRun.length > 0 && <div className="sub" style={{ marginTop: 6 }}>Actions run first. If any fails, the email is not sent.</div>}
                   </div>
-                  <div className="row" style={{ marginTop: 10, flexWrap: "wrap" }}>
-                  <button className="btn gold" disabled={!!busy || draft.trim().length < 2 || findBlanks(draft).length > 0} onClick={() => act("send", { body: draft, actions: willRun.map((a) => a.id) })}>
-                      {busy === "send" ? "WORKING…" : findBlanks(draft).length ? `FILL ${findBlanks(draft).length} BLANK${findBlanks(draft).length > 1 ? "S" : ""} FIRST` : willRun.length ? `APPROVE, DO ${willRun.length} ACTION${willRun.length > 1 ? "S" : ""} & SEND` : "APPROVE & SEND"}
+                  <div className="row" style={{ marginTop: 10, flexWrap: "wrap", gap: 10 }}>
+                    <button className="btn gold" disabled={!!busy || draft.trim().length < 2 || blanksLeft > 0} onClick={() => send(draft)}>
+                      {busy === "send" ? "WORKING…" : blanksLeft ? `FILL ${blanksLeft} BLANK${blanksLeft > 1 ? "S" : ""} FIRST` : willRun.length ? `APPROVE, DO ${willRun.length} ACTION${willRun.length > 1 ? "S" : ""} & SEND` : "APPROVE & SEND"}
                     </button>
                     <button className="btn" disabled={!!busy} onClick={() => act("save_draft", { body: draft })}>SAVE DRAFT</button>
-                    {cur.draft_body && <button className="btn" disabled={!!busy} onClick={() => act("discard_draft")}>DISCARD DRAFT</button>}
-                    <span className="spacer" />
-                    <button className="btn" disabled={!!busy} onClick={() => act("done")}>FILE AS DONE</button>
+                    {hasDraft && <button className="btn" disabled={!!busy} onClick={() => act("discard_draft")}>DISCARD DRAFT</button>}
+                    {editing && !needsEditor && hasDraft && <button className="btn" disabled={!!busy} onClick={() => { setDraft(cur.draft_body ?? ""); setEditing(false); }}>BACK TO OPTIONS</button>}
                   </div>
                 </div>
               )}
-              {cur.status === "done" && <button className="btn" onClick={() => act("reopen")}>REOPEN</button>}
-              {msg && <div className="sub" role="status" style={{ marginTop: 8 }}>{msg}</div>}
+
+              <div>
+                <div className="between" style={{ alignItems: "baseline", marginBottom: 8 }}>
+                  <div className="label">CONVERSATION{!showAll && msgs.length > 1 ? " · LATEST FROM CUSTOMER" : ""}</div>
+                  {msgs.length > 1 && <button className="link" onClick={() => setShowAll(!showAll)}>{showAll ? "Show latest only" : `Show all ${msgs.length} messages`}</button>}
+                </div>
+                <div className="msgs">
+                  {shown.map((m) => (
+                    <div key={m.id} className={`msg ${m.direction}`}>
+                      <div className="sub mono">{m.direction === "in" ? m.from_addr : "You"} · {when(m.sent_at)}</div>
+                      <div className={`msg-body ${showAll ? "" : "clamp"}`}>{tidy(m.body_text)}</div>
+                      {m.id !== photoMsg?.id && <Attachments msg={m} />}
+                    </div>
+                  ))}
+                  {msgs.length === 0 && <div className="sub">Loading the emails…</div>}
+                </div>
+              </div>
+
+              <div className="row foot-actions">
+                {cur.status !== "done" && ordered.length > 1 && <button className="btn" disabled={!!busy} onClick={() => setSel(nextAfter(cur.id))}>SKIP FOR NOW</button>}
+                {cur.status !== "done" && <button className="btn" disabled={!!busy} onClick={() => act("done")}>FILE AS DONE, NO REPLY</button>}
+                {cur.status === "done" && <button className="btn" onClick={() => act("reopen")}>REOPEN</button>}
+                <span className="spacer" />
+                {ordered.length > 0 && <span className="sub">Ticket {ordered.findIndex((t) => t.id === cur.id) + 1} of {ordered.length}</span>}
+              </div>
+              {msg && <div className="sub" role="status">{msg}</div>}
             </>
           )}
         </section>
