@@ -159,3 +159,6 @@ mark.pick { background: rgba(255,194,74,0.2); color: var(--gold-soft); border-ra
 .msg-body.clamp { max-height: 220px; overflow-y: auto; }
 .foot-actions { align-items: center; gap: 10px; padding-top: 12px; border-top: 1px solid rgba(56,214,255,0.18); }
 @media (max-width: 860px) { .inbox { grid-template-columns: 1fr; } .inbox-list { max-height: 50vh; } }
+.order-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.order-links a.btn { text-decoration: none; color: var(--cyan-soft); border-color: var(--cyan); }
+.order-links a.btn:hover { background: rgba(56,214,255,0.16); color: var(--text); }

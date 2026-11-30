@@ -62,6 +62,21 @@ const amountOf = (t: Ticket) => `${t.draft_reason ?? ""} ${t.note ?? ""}`.match(
 // Emails forwarded from store notifications arrive full of blank lines; tidy them for reading.
 const tidy = (s: string) => (s ?? "").replace(/[ \t\r‌ ]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 
+// Order numbers mentioned on a ticket (its actions, subject, Claude's reason and note), for links into Shopify admin.
+function orderNames(t: Ticket, ticketNos: Set<string>): string[] {
+  const out = new Set<string>();
+  for (const a of t.draft_actions ?? []) if (a.order) out.add(String(a.order).replace(/^#/, "").trim().toUpperCase());
+  const text = `${t.subject ?? ""}\n${t.draft_reason ?? ""}\n${t.note ?? ""}\n${t.draft_body ?? ""}\n${t.snippet ?? ""}`;
+  if (t.store_key === "mvp") for (const m of text.matchAll(/\bMVP-?\s?(\d{4,5})\b/gi)) out.add(`MVP-${m[1]}`);
+  else if (t.store_key === "arca") for (const m of text.matchAll(/\bAG\s?(\d{5})\b/gi)) out.add(`AG${m[1]}`);
+  else {
+    for (const m of text.matchAll(/(?:\border\s*(?:number\s*)?#?\s*|#)(\d{4,5})\b/gi)) out.add(m[1]!);
+    if (t.order_ref && /^\d{4,5}$/.test(t.order_ref)) out.add(t.order_ref);
+  }
+  // "#48391" in a note is usually another ticket, not an order.
+  return [...out].filter((n) => !ticketNos.has(n) && !/^0+$/.test(n)).slice(0, 4);
+}
+
 // A draft whose only blank is one clean [[CHOOSE: a || b]] becomes side-by-side option cards.
 function parseChoice(raw: string): string[] | null {
   const m = raw.match(/^\[\[\s*CHOOSE(?: ONE)?\s*:\s*([\s\S]*)\]\]$/i);
@@ -76,6 +91,10 @@ const fillChoice = (draft: string, raw: string, text: string) =>
 export default function Inbox({ onCount }: { onCount: (n: number) => void }) {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [sync, setSync] = useState<Sync[]>([]);
+  const [domains, setDomains] = useState<Record<string, string>>({});
+  useEffect(() => {
+    supabase.from("stores").select("key,shopify_domain").then(({ data }) => setDomains(Object.fromEntries((data ?? []).map((r) => [r.key, r.shopify_domain]))));
+  }, []);
   const [tab, setTab] = useState("you");
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [store, setStore] = useState("all");
@@ -187,6 +206,9 @@ export default function Inbox({ onCount }: { onCount: (n: number) => void }) {
     await load(); setBusy("");
   };
 
+  const ticketNos = useMemo(() => new Set(tickets.map((t) => String(t.ticket_no))), [tickets]);
+  const orders = cur ? orderNames(cur, ticketNos) : [];
+  const adminHandle = cur ? (domains[cur.store_key] ?? "").replace(/\.myshopify\.com$/, "") : "";
   const inbound = msgs.filter((m) => m.direction === "in");
   const latestIn = inbound[inbound.length - 1] ?? msgs[msgs.length - 1] ?? null;
   const photoMsg = [...inbound].reverse().find((m) => (m.attachments ?? []).some((a) => isImg(a) && !(a.inline && a.size < 15_000))) ?? null;
@@ -271,7 +293,14 @@ export default function Inbox({ onCount }: { onCount: (n: number) => void }) {
                 <div style={{ minWidth: 0 }}>
                   <div className="eyebrow"><span className="tno">TICKET #{cur.ticket_no}</span> · {(STORE_NAME[cur.store_key] ?? cur.store_key).toUpperCase()}{tab === "you" ? ` · ${GROUPS.find((g) => g.k === groupOf(cur))?.label}` : ` · ${STATUS[cur.status]?.label}`}</div>
                   <h2 className="t-title">{cur.customer_name || cur.customer_email}</h2>
-                  <div className="sub" style={{ fontSize: 13 }}>{cur.subject}{cur.order_ref ? ` · order #${cur.order_ref}` : ""} · {cur.customer_email}</div>
+                  <div className="sub" style={{ fontSize: 13 }}>{cur.subject} · {cur.customer_email}</div>
+                  {orders.length > 0 && (
+                    <div className="order-links">
+                      {orders.map((n) => adminHandle
+                        ? <a key={n} className="btn chip" href={`https://admin.shopify.com/store/${adminHandle}/orders?query=${encodeURIComponent(n)}`} target="_blank" rel="noopener noreferrer">ORDER {/^\d/.test(n) ? "#" : ""}{n} ↗</a>
+                        : <span key={n} className="sub">Order {n}</span>)}
+                    </div>
+                  )}
                 </div>
                 {cur.status !== "done" && (
                   <div style={{ textAlign: "right" }}>
@@ -451,7 +480,7 @@ function parseBlank(raw: string): { kind: "choose" | "add"; label: string; optio
   return { kind: "add", label: inner.replace(/^(ADD|INSERT|FILL|TBD)\s*:?\s*/i, "") || "Fill this in", options: [] };
 }
 
-export type HubAction = { id: string; when?: string | null; type: string; summary: string };
+export type HubAction = { id: string; when?: string | null; type: string; summary: string; order?: string };
 
 function Blanks({ draft, setDraft, actions, onPick }: { draft: string; setDraft: (s: string) => void; actions: HubAction[]; onPick: (text: string) => void }) {
   const blanks = findBlanks(draft);
