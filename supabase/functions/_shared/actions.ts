@@ -140,8 +140,13 @@ async function run(storeKey: string, a: Action): Promise<string> {
       if (!st.length) throw new StoreError(`Shopify couldn't work out a refund for those items on ${o.name}.`);
       transactions = st.map((t: any) => ({ orderId: o.id, parentId: t.parentTransaction?.id, amount: Number(t.amountSet.shopMoney.amount), gateway: t.gateway, kind: "REFUND" }));
     }
-    const r = await shopGraphQL(s, `mutation($input: RefundInput!){ refundCreate(input:$input){ refund{ totalRefundedSet{ shopMoney{ amount } } } userErrors{ message } } }`, {
+    // Since API 2026-04 Shopify requires an idempotency key on refundCreate. One key per action attempt
+    // (action id + time), so a retry after a real failure isn't answered with the cached failure;
+    // runTicketActions already skips actions that succeeded, so a refund can't be sent twice from the Hub.
+    const key = `hub-${a.id}-${Date.now()}`;
+    const r = await shopGraphQL(s, `mutation($input: RefundInput!, $key: String!){ refundCreate(input:$input) @idempotent(key: $key) { refund{ totalRefundedSet{ shopMoney{ amount } } } userErrors{ message } } }`, {
       input: { orderId: o.id, refundLineItems, transactions, notify: false, note: (a.note ?? "Partial refund from the Hub support inbox").slice(0, 250) },
+      key,
     });
     const e = errs(r, "refundCreate");
     if (e) throw new StoreError(`Refund on ${o.name} failed: ${e}`);
