@@ -88,7 +88,7 @@ Deno.serve(async (req) => {
   for (const s of stores ?? []) {
     try {
       const r = await syncStore(s.key, s.support_email, 4, only ? 120_000 : 40_000);
-      await admin.from("gmail_sync_state").upsert({ store_key: s.key, mailbox: s.support_email, last_sync_at: new Date().toISOString(), ok: true, detail: `${r.checked} threads watched, ${r.updated} updated${r.pending ? `, ${r.pending} still loading` : ""}` });
+      await admin.from("gmail_sync_state").upsert({ store_key: s.key, mailbox: s.support_email, last_sync_at: new Date().toISOString(), ok: true, detail: `${r.checked} threads watched, ${r.updated} updated${r.pending ? `, ${r.pending} still loading` : ""}${r.failed ? `, ${r.failed.length} skipped (couldn't save: ${r.failed[0].error.slice(0, 200)})` : ""}` });
       out[s.key] = { ok: true, ...r };
     } catch (e) {
       const msg = (e as Error).message;

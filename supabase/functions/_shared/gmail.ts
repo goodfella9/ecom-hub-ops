@@ -135,17 +135,29 @@ const stripQuoted = (t: string) => t.split(/\n(?:On .{5,200}wrote:|-{2,} ?Origin
 export const addr = (v: string) => (v.match(/<([^>]+)>/)?.[1] ?? v).trim().toLowerCase();
 const nameOf = (v: string) => v.match(/^\s*"?([^"<]+?)"?\s*</)?.[1]?.trim() ?? null;
 
+// Text that PostgREST/Postgres will accept: no NUL characters and no lone UTF-16 surrogates.
+// A lone surrogate (e.g. an emoji cut in half by .slice) makes PostgREST reject the whole
+// request body with "Empty or invalid json", which used to stop the store's entire sync.
+export const clean = (s: string | null | undefined) =>
+  (s ?? "").replace(/\u0000/g, "").replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
+// Cut to at most n UTF-16 units without splitting a surrogate pair.
+export const cut = (s: string, n: number) => {
+  if (s.length <= n) return s;
+  const code = s.charCodeAt(n - 1);
+  return s.slice(0, code >= 0xd800 && code <= 0xdbff ? n - 1 : n);
+};
+
 export function parseMessage(m: any) {
   const p: Part = m.payload ?? {};
   const html = findBody(p, "text/html");
-  const raw = findBody(p, "text/plain") ?? (html ? stripHtml(html) : (m.snippet ?? ""));
+  const raw = clean(findBody(p, "text/plain") ?? (html ? stripHtml(html) : (m.snippet ?? "")));
   return {
     id: m.id as string,
     labels: (m.labelIds ?? []) as string[],
-    from: header(p, "From"), to: header(p, "To"), subject: header(p, "Subject"),
+    from: clean(header(p, "From")), to: clean(header(p, "To")), subject: clean(header(p, "Subject")),
     rfcId: header(p, "Message-ID") || header(p, "Message-Id"), references: header(p, "References"),
     sentAt: new Date(Number(m.internalDate)).toISOString(),
-    body: stripQuoted(raw).slice(0, 20000),
+    body: cut(stripQuoted(raw), 20000),
     fullBody: raw,
     attachments: findAttachments(p),
   };
@@ -208,17 +220,18 @@ export async function syncThread(store_key: string, mailbox: string, threadId: s
   const notice = cust.via === "email" && isNotification(cust.email);
   const row = {
     store_key, gmail_thread_id: threadId, gmail_history_id: String(t.historyId ?? ""), subject: firstIn.subject || "(no subject)",
-    customer_email: cust.email, customer_name: cust.name, snippet: (last.body || t.snippet || "").slice(0, 280),
+    customer_email: cust.email, customer_name: cust.name, snippet: cut(clean(last.body || t.snippet || ""), 280),
     status, order_ref: order, last_message_at: last.sentAt, last_from_customer: lastFromCustomer, unread, in_spam: inSpam,
     updated_at: new Date().toISOString(),
     ...(cust.via !== "email" ? { category: cust.via } : notice ? { category: "notification", priority: 3 } : {}),
   };
   const { data: tk, error } = await admin.from("tickets").upsert(row, { onConflict: "store_key,gmail_thread_id" }).select("id").single();
-  if (error) throw new MailError(`Hub database error: ${error.message}`);
-  await admin.from("ticket_messages").upsert(msgs.map((m: any) => ({
+  if (error) throw new MailError(`Hub database error (thread ${threadId}): ${error.message}`);
+  const { error: mErr } = await admin.from("ticket_messages").upsert(msgs.map((m: any) => ({
     ticket_id: tk.id, gmail_message_id: m.id, rfc_message_id: m.rfcId, direction: mine(m) ? "out" : "in",
     from_addr: m.from, to_addr: m.to, subject: m.subject, sent_at: m.sentAt, body_text: m.body, attachments: m.attachments,
   })), { onConflict: "gmail_message_id" });
+  if (mErr) throw new MailError(`Hub database error saving messages (thread ${threadId}): ${mErr.message}`);
   return tk.id as string;
 }
 
@@ -241,16 +254,25 @@ export async function syncStore(store_key: string, mailbox: string, days = 4, bu
   const knownMap = new Map((known ?? []).map((k) => [k.gmail_thread_id, k]));
   for (const k of known ?? []) if (k.status !== "done" && !listed.has(k.gmail_thread_id)) listed.set(k.gmail_thread_id, { hid: "", spam: false });
 
+  // One bad thread must not stop the rest of the mailbox from syncing: skip it, keep going, report it.
   let updated = 0, pending = 0;
+  const failed: { thread: string; error: string }[] = [];
   for (const [id, { hid, spam }] of listed) {
     const k = knownMap.get(id);
     if (k && hid && k.gmail_history_id === hid) continue;
     if (Date.now() - t0 > budgetMs) { pending++; continue; }
     try { await syncThread(store_key, mailbox, id, spam); updated++; }
-    catch (e) { if (!/HTTP 404/.test((e as Error).message)) throw e; }
+    catch (e) {
+      const msg = (e as Error).message;
+      if (/HTTP 404/.test(msg)) continue;
+      // Mailbox-level problems (auth, quota) are not about this thread: report them as a failed sync.
+      if (/HTTP (401|403|429)|Google hasn't authorized|Google refused access|GOOGLE_SA_KEY/i.test(msg)) throw e;
+      console.error(`gmail sync ${store_key} thread ${id}: ${msg}`);
+      failed.push({ thread: id, error: msg });
+    }
   }
   await completedLabel(store_key, mailbox);
-  return { checked: listed.size, updated, pending };
+  return { checked: listed.size, updated, pending, ...(failed.length ? { failed } : {}) };
 }
 
 // ---------- actions ----------
